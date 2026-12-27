@@ -14,9 +14,12 @@ Scriptname MantellaQuestChecks Hidden
 Bool Function SetCheckList(String version, String[] functions, String[] subjects, String[] arguments) Global Native
 String Function GetListVersion() Global Native
 Float[] Function Evaluate() Global Native
+String[] Function AskAboutPeople(String[] names, String[] baseIds, String[] refIds, Faction following) Global Native
 ```
 
 `Evaluate` returns one number per check. Two reserved values mark a check whose subject doesn't exist in this game (`-9999901`) or isn't loaded right now, such as an NPC far away (`-9999902`).
+
+`AskAboutPeople` tells Mantella's World Stories what the game knows about people, wherever they are. It takes names and the last six digits of their base and reference FormIDs (empty if not known), and returns one text per person, `flags|reference id|name in this game`. The flags are added up: 1 exists, 2 dead, 4 child, 8 following the player, 16 in memory right now, 32 disabled (only known with 16). Someone who isn't in memory counts as dead if their base character has died at least once.
 
 ## Script variables
 

@@ -8,6 +8,8 @@
 // Each check runs one of the game's own condition functions (the ones quest dialogue conditions use),
 // so the answers match what the console shows. Any condition function can be asked: the game's command
 // table says what kind of value each one takes, and the values are read accordingly.
+//
+// For World Stories it also answers what the game knows about people anywhere in the world (AskAboutPeople).
 
 namespace
 {
@@ -526,12 +528,174 @@ namespace
 		return answers;
 	}
 
+	// What AskAboutPeople says about a person, added up (Mantella's src/world_stories/game_messages.py)
+	enum PersonFlag : std::uint32_t
+	{
+		kExists = 1,
+		kDead = 2,
+		kChild = 4,
+		kFollower = 8,
+		kInMemory = 16,
+		kDisabled = 32,  // Only known with kInMemory
+	};
+
+	// The base characters of the game and its mods, filled once the game's data is loaded. They never leave memory
+	std::unordered_multimap<std::string, RE::FormID> g_peopleByName;     // Lowercase name
+	std::unordered_multimap<RE::FormID, RE::FormID>  g_peopleByLocalID;  // The FormID within its file
+
+	constexpr bool IsLight(RE::FormID a_formID) { return (a_formID >> 24) == 0xFE; }
+
+	// The part of a FormID that is the same for every player: which place its file has in the load order differs
+	constexpr RE::FormID LocalID(RE::FormID a_formID) { return a_formID & (IsLight(a_formID) ? 0xFFF : 0xFFFFFF); }
+
+	// As Mantella has it: the last six digits, or for light plugins the last three. 0 if it isn't known
+	RE::FormID ParseLocalID(std::string_view a_text)
+	{
+		RE::FormID id = 0;
+		const auto end = a_text.data() + a_text.size();
+		const auto [pointer, error] = std::from_chars(a_text.data(), end, id, 16);
+		return !a_text.empty() && error == std::errc{} && pointer == end ? id : 0;
+	}
+
+	// The base character Mantella means. Files of different mods use the same numbers, so the name has to fit too. Only for the original
+	// game the number is enough: in a game that isn't in English, its people have other names than in Mantella's list
+	RE::TESNPC* FindPerson(std::string_view a_name, RE::FormID a_localID)
+	{
+		RE::TESNPC* found = nullptr;
+		const auto  name = ToLower(a_name);
+		if (a_localID != 0) {
+			const auto [first, last] = g_peopleByLocalID.equal_range(a_localID);
+			for (auto it = first; it != last; ++it) {
+				auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(it->second);
+				if (!npc) {
+					continue;
+				}
+				if (ToLower(npc->GetName()) == name) {
+					return npc;
+				}
+				if ((it->second >> 24) < std::size(kMasterFiles)) {
+					found = npc;
+				}
+			}
+			return found;
+		}
+		const auto [first, last] = g_peopleByName.equal_range(name);
+		for (auto it = first; it != last; ++it) {
+			auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(it->second);
+			if (npc && npc->IsUnique()) {
+				return npc;
+			}
+			if (!found) {
+				found = npc;
+			}
+		}
+		return found;
+	}
+
+	// Everyone the game is moving around right now, by base character. Mostly people near the player, and followers
+	std::unordered_map<const RE::TESNPC*, RE::Actor*> FindActiveActors()
+	{
+		std::unordered_map<const RE::TESNPC*, RE::Actor*> actors;
+		auto* lists = RE::ProcessLists::GetSingleton();
+		if (!lists) {
+			return actors;
+		}
+		for (const auto* handles : { &lists->highActorHandles, &lists->middleHighActorHandles, &lists->middleLowActorHandles, &lists->lowActorHandles }) {
+			for (const auto& handle : *handles) {
+				const auto actor = handle.get();
+				if (actor && !actor->IsPlayerRef() && !actor->IsDynamicForm()) {  // Copies made by a script or a spell aren't the person
+					actors.emplace(actor->GetActorBase(), actor.get());
+				}
+			}
+		}
+		return actors;
+	}
+
+	// The person as placed in the world, or null while they aren't in memory
+	RE::Actor* FindPlacedPerson(const RE::TESNPC* a_npc, RE::FormID a_refLocalID, const std::unordered_map<const RE::TESNPC*, RE::Actor*>& a_active)
+	{
+		if (a_refLocalID != 0) {
+			// Placed by the file the character is from
+			const auto npcID = a_npc->GetFormID();
+			const auto refID = (npcID - LocalID(npcID)) | (a_refLocalID & (IsLight(npcID) ? 0xFFF : 0xFFFFFF));
+			auto*      actor = RE::TESForm::LookupByID<RE::Actor>(refID);
+			if (actor && actor->GetActorBase() == a_npc) {
+				return actor;
+			}
+		}
+		const auto it = a_active.find(a_npc);
+		return it != a_active.end() ? it->second : nullptr;
+	}
+
+	// How often a character died, copies of them included. Can be below 0
+	double GetDeadCount(RE::TESNPC* a_npc)
+	{
+		const auto it = g_conditionFunctions.find("getdeadcount");
+		auto*      player = RE::PlayerCharacter::GetSingleton();
+		double     count = 0.0;
+		if (it != g_conditionFunctions.end() && player) {
+			it->second->conditionFunction(player, static_cast<RE::TESForm*>(a_npc), nullptr, count);
+		}
+		return count;
+	}
+
+	std::string DescribePerson(std::string_view a_name, RE::FormID a_localID, RE::FormID a_refLocalID, const std::unordered_map<const RE::TESNPC*, RE::Actor*>& a_active, RE::TESFaction* a_following)
+	{
+		auto* npc = FindPerson(a_name, a_localID);
+		if (!npc) {
+			return "0||"s;
+		}
+		std::uint32_t flags = kExists;
+		RE::FormID    refID = 0;
+		const char*   name = npc->GetName();
+		if (const auto* race = npc->GetRace(); race && race->IsChildRace()) {
+			flags |= kChild;
+		}
+		if (auto* actor = FindPlacedPerson(npc, a_refLocalID, a_active)) {
+			// Their own state. The number of deaths would also count copies of them
+			flags |= kInMemory;
+			refID = LocalID(actor->GetFormID());
+			name = actor->GetDisplayFullName();
+			if (actor->IsDead()) {
+				flags |= kDead;
+			}
+			if (actor->IsPlayerTeammate() || (a_following && actor->GetFactionRank(a_following, false) >= 1)) {
+				flags |= kFollower;
+			}
+			if (actor->IsDisabled()) {
+				flags |= kDisabled;
+			}
+		} else if (GetDeadCount(npc) > 0.0) {
+			flags |= kDead;
+		}
+		return std::format("{}|{}|{}", flags, refID != 0 ? std::format("{:06X}", refID) : ""s, name ? name : "");
+	}
+
+	// Runs on the main thread like Evaluate, as it reads game state
+	std::vector<std::string> AskAboutPeople(RE::StaticFunctionTag*, std::vector<std::string> a_names, std::vector<std::string> a_baseIDs, std::vector<std::string> a_refIDs, RE::TESFaction* a_following)
+	{
+		std::vector<std::string> answers;
+		if (a_baseIDs.size() != a_names.size() || a_refIDs.size() != a_names.size()) {
+			logs::warn("AskAboutPeople: {} names, {} base IDs, {} reference IDs - no answers", a_names.size(), a_baseIDs.size(), a_refIDs.size());
+			return answers;
+		}
+		std::scoped_lock lock(g_lock);
+		const auto       active = FindActiveActors();
+		answers.reserve(a_names.size());
+		for (std::size_t i = 0; i < a_names.size(); ++i) {
+			answers.push_back(DescribePerson(a_names[i], ParseLocalID(a_baseIDs[i]), ParseLocalID(a_refIDs[i]), active, a_following));
+			logs::info("Asked about {} ({}, {}): {}", a_names[i], a_baseIDs[i], a_refIDs[i], answers.back());
+		}
+		return answers;
+	}
+
 	bool RegisterFunctions(RE::BSScript::IVirtualMachine* a_vm)
 	{
 		constexpr auto script = "MantellaQuestChecks"sv;
 		a_vm->RegisterFunction("SetCheckList"sv, script, SetCheckList);
 		a_vm->RegisterFunction("GetListVersion"sv, script, GetListVersion, true);
 		a_vm->RegisterFunction("Evaluate"sv, script, Evaluate);
+		a_vm->RegisterFunction("AskAboutPeople"sv, script, AskAboutPeople);
 		return true;
 	}
 
@@ -558,8 +722,16 @@ namespace
 					g_questsByEditorID.emplace(ToLower(editorID), quest->GetFormID());
 				}
 			}
+			for (const auto* npc : dataHandler->GetFormArray<RE::TESNPC>()) {
+				const char* name = npc ? npc->GetName() : nullptr;
+				if (name && name[0] && npc->GetFormID() != 0x7) {  // Not the player
+					g_peopleByName.emplace(ToLower(name), npc->GetFormID());
+					g_peopleByLocalID.emplace(LocalID(npc->GetFormID()), npc->GetFormID());
+				}
+			}
 		}
 		logs::info("Found {} quests by editor ID", g_questsByEditorID.size());
+		logs::info("Found {} characters by name", g_peopleByName.size());
 	}
 }
 
