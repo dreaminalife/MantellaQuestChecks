@@ -10,7 +10,10 @@
 // table says what kind of value each one takes, and the values are read accordingly.
 //
 // For World Stories it also answers what the game knows about people anywhere in the world (AskAboutPeople), and which of them can walk
-// up to the player in the town they live in (FindWhoCanCome).
+// up to the player in the town they live in (FindWhoCanCome). For meetings, it finds people wherever they are (FindPeople), and places and
+// spots to stand at (places.cpp).
+
+#include "places.h"
 
 namespace
 {
@@ -696,34 +699,64 @@ namespace
 		return answers;
 	}
 
-	// Which kind of place a location is, by its keywords from Skyrim.esm. Mods that add places use them too
-	enum PlaceKeyword : RE::FormID
+	// Everyone among these characters who is in memory, wherever they are. Looks at everything the game has in memory, so only for those
+	// FindPlacedPerson doesn't find
+	std::unordered_map<const RE::TESNPC*, RE::Actor*> SearchEverywhere(const std::unordered_set<const RE::TESNPC*>& a_people)
 	{
-		kLocTypeDungeon = 0x130DB,
-		kLocTypeTown = 0x13166,
-		kLocTypeSettlement = 0x13167,
-		kLocTypeCity = 0x13168,
-		kLocTypeOrcStronghold = 0x130E9,
-		kLocTypeHabitation = 0x39793,
-	};
-
-	// The town a place lies in: a city or village, or otherwise a farm, a mine, a stronghold and the like. Null in open country and in
-	// dungeons, also in those that belong to a town
-	const RE::BGSLocation* FindTown(const RE::BGSLocation* a_place)
-	{
-		const RE::BGSLocation* settlement = nullptr;
-		for (const auto* place = a_place; place; place = place->parentLoc) {
-			if (place->HasKeywordID(kLocTypeDungeon)) {
-				return nullptr;
-			}
-			if (place->HasKeywordID(kLocTypeCity) || place->HasKeywordID(kLocTypeTown)) {
-				return place;  // Also for a settlement inside of it, such as Honningbrew Meadery in Whiterun
-			}
-			if (!settlement && (place->HasKeywordID(kLocTypeSettlement) || place->HasKeywordID(kLocTypeOrcStronghold) || place->HasKeywordID(kLocTypeHabitation))) {
-				settlement = place;
+		std::unordered_map<const RE::TESNPC*, RE::Actor*> found;
+		const auto& [forms, lock] = RE::TESForm::GetAllForms();
+		const RE::BSReadLockGuard guard(lock);
+		if (forms) {
+			for (const auto& [id, form] : *forms) {
+				if (!form || !form->Is(RE::FormType::ActorCharacter) || form->IsDynamicForm() || form->IsDeleted()) {
+					continue;
+				}
+				auto* actor = static_cast<RE::Actor*>(form);
+				if (const auto* npc = actor->GetActorBase(); a_people.contains(npc)) {
+					found.emplace(npc, actor);
+				}
 			}
 		}
-		return settlement;
+		return found;
+	}
+
+	// The people themselves, wherever they are, in the same order. None for somebody who isn't in memory, or doesn't exist in this game.
+	// Runs on the main thread like Evaluate, as it reads game state
+	std::vector<RE::Actor*> FindPeople(RE::StaticFunctionTag*, std::vector<std::string> a_names, std::vector<std::string> a_baseIDs, std::vector<std::string> a_refIDs)
+	{
+		std::vector<RE::Actor*> people(a_names.size(), nullptr);
+		if (a_baseIDs.size() != a_names.size() || a_refIDs.size() != a_names.size()) {
+			logs::warn("FindPeople: {} names, {} base IDs, {} reference IDs - nobody", a_names.size(), a_baseIDs.size(), a_refIDs.size());
+			return people;
+		}
+		std::scoped_lock lock(g_lock);
+		const auto       active = FindActiveActors();
+
+		std::vector<const RE::TESNPC*>        characters(a_names.size(), nullptr);
+		std::unordered_set<const RE::TESNPC*> missing;
+		for (std::size_t i = 0; i < a_names.size(); ++i) {
+			const auto* npc = FindPerson(a_names[i], ParseLocalID(a_baseIDs[i]));
+			characters[i] = npc;
+			people[i] = npc ? FindPlacedPerson(npc, ParseLocalID(a_refIDs[i]), active) : nullptr;
+			if (npc && !people[i]) {
+				missing.insert(npc);
+			}
+		}
+		const auto  everywhere = missing.empty() ? std::unordered_map<const RE::TESNPC*, RE::Actor*>() : SearchEverywhere(missing);
+		std::size_t count = 0;
+		for (std::size_t i = 0; i < a_names.size(); ++i) {
+			if (const auto it = everywhere.find(characters[i]); !people[i] && it != everywhere.end()) {
+				people[i] = it->second;
+				logs::info("{} ({}, {}) is in memory as {:08X}", a_names[i], a_baseIDs[i], a_refIDs[i], it->second->GetFormID());
+			}
+			if (people[i]) {
+				++count;
+			} else {
+				logs::info("{} ({}, {}) {}", a_names[i], a_baseIDs[i], a_refIDs[i], characters[i] ? "isn't in memory" : "doesn't exist in this game");
+			}
+		}
+		logs::info("Found {} of {} people", count, a_names.size());
+		return people;
 	}
 
 	// Why this person can't walk up to the player now, or null if they can. Whether they are free to talk is up to the scripts
@@ -735,7 +768,7 @@ namespace
 		if (a_actor->IsDead() || a_actor->IsDisabled()) {
 			return "dead or not there";
 		}
-		if (FindTown(a_actor->GetEditorLocation()) != a_town) {
+		if (Places::FindTown(a_actor->GetEditorLocation()) != a_town) {
 			return "lives somewhere else";
 		}
 		if (IsFollowing(a_actor, a_following)) {
@@ -761,7 +794,7 @@ namespace
 			return found;
 		}
 		auto*       player = RE::PlayerCharacter::GetSingleton();
-		const auto* town = player ? FindTown(player->GetCurrentLocation()) : nullptr;
+		const auto* town = player ? Places::FindTown(player->GetCurrentLocation()) : nullptr;
 		if (!town) {
 			logs::info("Nobody comes: the player isn't in a town");
 			return found;
@@ -780,6 +813,22 @@ namespace
 		return found;
 	}
 
+	// The text of a line in the journal. It isn't kept in saves, so this has to be done again after the game has started. False if the quest
+	// has no such line
+	bool SetObjectiveText(RE::StaticFunctionTag*, RE::TESQuest* a_quest, std::int32_t a_objective, std::string a_text)
+	{
+		if (a_quest) {
+			for (auto* objective : a_quest->objectives) {
+				if (objective && objective->index == a_objective) {
+					objective->displayText = RE::BSFixedString(a_text.c_str());
+					return true;
+				}
+			}
+		}
+		logs::warn("SetObjectiveText: no objective {}", a_objective);
+		return false;
+	}
+
 	bool RegisterFunctions(RE::BSScript::IVirtualMachine* a_vm)
 	{
 		constexpr auto script = "MantellaQuestChecks"sv;
@@ -788,6 +837,9 @@ namespace
 		a_vm->RegisterFunction("Evaluate"sv, script, Evaluate);
 		a_vm->RegisterFunction("AskAboutPeople"sv, script, AskAboutPeople);
 		a_vm->RegisterFunction("FindWhoCanCome"sv, script, FindWhoCanCome);
+		a_vm->RegisterFunction("FindPeople"sv, script, FindPeople);
+		a_vm->RegisterFunction("SetObjectiveText"sv, script, SetObjectiveText);
+		Places::RegisterFunctions(a_vm, script);
 		return true;
 	}
 
