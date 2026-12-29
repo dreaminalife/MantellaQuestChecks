@@ -9,7 +9,8 @@
 // so the answers match what the console shows. Any condition function can be asked: the game's command
 // table says what kind of value each one takes, and the values are read accordingly.
 //
-// For World Stories it also answers what the game knows about people anywhere in the world (AskAboutPeople).
+// For World Stories it also answers what the game knows about people anywhere in the world (AskAboutPeople), and which of them can walk
+// up to the player in the town they live in (FindWhoCanCome).
 
 namespace
 {
@@ -639,6 +640,12 @@ namespace
 		return count;
 	}
 
+	// Following the player, also with Mantella's follow action, whose faction is a_following
+	bool IsFollowing(RE::Actor* a_actor, RE::TESFaction* a_following)
+	{
+		return a_actor->IsPlayerTeammate() || (a_following && a_actor->GetFactionRank(a_following, false) >= 1);
+	}
+
 	std::string DescribePerson(std::string_view a_name, RE::FormID a_localID, RE::FormID a_refLocalID, const std::unordered_map<const RE::TESNPC*, RE::Actor*>& a_active, RE::TESFaction* a_following)
 	{
 		auto* npc = FindPerson(a_name, a_localID);
@@ -659,7 +666,7 @@ namespace
 			if (actor->IsDead()) {
 				flags |= kDead;
 			}
-			if (actor->IsPlayerTeammate() || (a_following && actor->GetFactionRank(a_following, false) >= 1)) {
+			if (IsFollowing(actor, a_following)) {
 				flags |= kFollower;
 			}
 			if (actor->IsDisabled()) {
@@ -689,6 +696,90 @@ namespace
 		return answers;
 	}
 
+	// Which kind of place a location is, by its keywords from Skyrim.esm. Mods that add places use them too
+	enum PlaceKeyword : RE::FormID
+	{
+		kLocTypeDungeon = 0x130DB,
+		kLocTypeTown = 0x13166,
+		kLocTypeSettlement = 0x13167,
+		kLocTypeCity = 0x13168,
+		kLocTypeOrcStronghold = 0x130E9,
+		kLocTypeHabitation = 0x39793,
+	};
+
+	// The town a place lies in: a city or village, or otherwise a farm, a mine, a stronghold and the like. Null in open country and in
+	// dungeons, also in those that belong to a town
+	const RE::BGSLocation* FindTown(const RE::BGSLocation* a_place)
+	{
+		const RE::BGSLocation* settlement = nullptr;
+		for (const auto* place = a_place; place; place = place->parentLoc) {
+			if (place->HasKeywordID(kLocTypeDungeon)) {
+				return nullptr;
+			}
+			if (place->HasKeywordID(kLocTypeCity) || place->HasKeywordID(kLocTypeTown)) {
+				return place;  // Also for a settlement inside of it, such as Honningbrew Meadery in Whiterun
+			}
+			if (!settlement && (place->HasKeywordID(kLocTypeSettlement) || place->HasKeywordID(kLocTypeOrcStronghold) || place->HasKeywordID(kLocTypeHabitation))) {
+				settlement = place;
+			}
+		}
+		return settlement;
+	}
+
+	// Why this person can't walk up to the player now, or null if they can. Whether they are free to talk is up to the scripts
+	const char* WhyNotComing(RE::Actor* a_actor, const RE::BGSLocation* a_town, RE::PlayerCharacter* a_player, RE::TESFaction* a_following, float a_maxDistance)
+	{
+		if (!a_actor) {
+			return "not in memory";
+		}
+		if (a_actor->IsDead() || a_actor->IsDisabled()) {
+			return "dead or not there";
+		}
+		if (FindTown(a_actor->GetEditorLocation()) != a_town) {
+			return "lives somewhere else";
+		}
+		if (IsFollowing(a_actor, a_following)) {
+			return "follows the player";
+		}
+		if (a_maxDistance > 0.0f) {
+			if (!a_actor->Is3DLoaded()) {
+				return "not around";
+			}
+			if (a_actor->GetPosition().GetDistance(a_player->GetPosition()) > a_maxDistance) {
+				return "too far away";
+			}
+		}
+		return nullptr;
+	}
+
+	// Runs on the main thread like Evaluate, as it reads game state
+	std::vector<RE::Actor*> FindWhoCanCome(RE::StaticFunctionTag*, std::vector<std::string> a_names, std::vector<std::string> a_baseIDs, std::vector<std::string> a_refIDs, RE::TESFaction* a_following, float a_maxDistance)
+	{
+		std::vector<RE::Actor*> found;
+		if (a_baseIDs.size() != a_names.size() || a_refIDs.size() != a_names.size()) {
+			logs::warn("FindWhoCanCome: {} names, {} base IDs, {} reference IDs - nobody", a_names.size(), a_baseIDs.size(), a_refIDs.size());
+			return found;
+		}
+		auto*       player = RE::PlayerCharacter::GetSingleton();
+		const auto* town = player ? FindTown(player->GetCurrentLocation()) : nullptr;
+		if (!town) {
+			logs::info("Nobody comes: the player isn't in a town");
+			return found;
+		}
+		std::scoped_lock lock(g_lock);
+		const auto       active = FindActiveActors();
+		for (std::size_t i = 0; i < a_names.size(); ++i) {
+			auto*       npc = FindPerson(a_names[i], ParseLocalID(a_baseIDs[i]));
+			auto*       actor = npc ? FindPlacedPerson(npc, ParseLocalID(a_refIDs[i]), active) : nullptr;
+			const char* reason = WhyNotComing(actor, town, player, a_following, a_maxDistance);
+			if (!reason) {
+				found.push_back(actor);
+			}
+			logs::info("Can {} come to the player in {}: {}", a_names[i], town->GetName(), reason ? reason : "yes");
+		}
+		return found;
+	}
+
 	bool RegisterFunctions(RE::BSScript::IVirtualMachine* a_vm)
 	{
 		constexpr auto script = "MantellaQuestChecks"sv;
@@ -696,6 +787,7 @@ namespace
 		a_vm->RegisterFunction("GetListVersion"sv, script, GetListVersion, true);
 		a_vm->RegisterFunction("Evaluate"sv, script, Evaluate);
 		a_vm->RegisterFunction("AskAboutPeople"sv, script, AskAboutPeople);
+		a_vm->RegisterFunction("FindWhoCanCome"sv, script, FindWhoCanCome);
 		return true;
 	}
 
