@@ -278,7 +278,7 @@ namespace
 		constexpr std::size_t kTries = 12;
 
 		std::vector<RE::NiPoint3> best;
-		for (std::size_t first = 0; first < std::min(kTries, a_candidates.size()) && best.size() < a_count; ++first) {
+		for (std::size_t first = 0; first < (std::min)(kTries, a_candidates.size()) && best.size() < a_count; ++first) {
 			std::vector<RE::NiPoint3> group{ a_candidates[first].position };
 			while (group.size() < a_count) {
 				const Candidate* next = nullptr;

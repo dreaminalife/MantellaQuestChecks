@@ -213,7 +213,7 @@ bool Ground::IsStraightWay(const RE::NiPoint3& a_from, const RE::NiPoint3& a_to)
 	constexpr float kReach = 64.0f;
 	constexpr float kAtTheDoor = 72.0f;  // A point where people arrive can lie a little beside the ground
 	const float     length = std::hypot(a_to.x - a_from.x, a_to.y - a_from.y);
-	const int       steps = std::max(1, static_cast<int>(length / kStep));
+	const int       steps = (std::max)(1, static_cast<int>(length / kStep));  // In brackets, as Windows has a macro with this name
 	float           height = a_from.z;
 	for (int i = 1; i <= steps; ++i) {
 		const float        part = static_cast<float>(i) / static_cast<float>(steps);
